@@ -1,0 +1,117 @@
+name: NetScan lab verification
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests-sast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Install pinned Python dependencies and Bandit
+        run: |
+          python -m pip install -r requirements.txt -r requirements-dev.txt bandit==1.9.4
+          python -m pip check
+      - name: Install Nmap for only the loopback integration
+        run: |
+          if ! command -v nmap >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends nmap
+          fi
+          mkdir -p ci-evidence
+          nmap --version > ci-evidence/nmap-version.txt
+      - name: Unit tests and single temporary loopback integration
+        run: |
+          set -o pipefail
+          mkdir -p ci-evidence
+          python -m pytest -q -rs --junitxml=ci-evidence/tests.xml | tee ci-evidence/tests.txt
+          python - <<'PY'
+          from xml.etree import ElementTree
+          root = ElementTree.parse("ci-evidence/tests.xml").getroot()
+          case = [c for c in root.iter("testcase") if c.attrib.get("name") == "test_loopback_tcp_integration"]
+          if len(case) != 1 or any(case[0].find(tag) is not None for tag in ("skipped", "failure", "error")):
+              raise SystemExit("Required loopback Nmap integration did not pass")
+          PY
+      - name: Generate offline synthetic example
+        run: python run.py --demo --output ci-evidence/demo
+      - name: Block medium or high SAST findings
+        run: bandit -r netscan run.py -ll -ii -f json -o ci-evidence/bandit.json
+      - name: Confirm scan-only source fixture is rejected
+        if: ${{ !cancelled() }}
+        run: bash scripts/test_negative.sh bandit
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: tests-sast-demo-evidence
+          path: ci-evidence/
+          if-no-files-found: error
+          retention-days: 30
+  dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Install pinned dependency scanner
+        run: python -m pip install pip-audit==2.10.1
+      - name: Block known advisories in pinned runtime and test dependencies
+        run: |
+          mkdir -p ci-evidence
+          pip-audit --strict --no-deps --disable-pip -r requirements.txt -r requirements-dev.txt -f json -o ci-evidence/pip-audit.json
+      - name: Confirm outdated manifest is rejected
+        if: ${{ !cancelled() }}
+        run: bash scripts/test_negative.sh pip-audit
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: dependency-evidence
+          path: ci-evidence/
+          if-no-files-found: error
+          retention-days: 30
+  secrets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Install checksum-pinned Trivy
+        run: bash scripts/install-trivy.sh
+      - name: Candidate secret scan with redacted evidence
+        run: |
+          mkdir -p ci-evidence
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          mkdir -p "$tmp/snapshot"
+          git archive HEAD | tar -xf - -C "$tmp/snapshot"
+          rc=0
+          trivy fs --scanners secret --exit-code 1 --format json --output "$tmp/raw.json" "$tmp/snapshot" || rc=$?
+          python scripts/redact_trivy.py "$tmp/raw.json" ci-evidence/secrets.json
+          exit "$rc"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: secret-evidence
+          path: ci-evidence/
+          if-no-files-found: error
+          retention-days: 30

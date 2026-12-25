@@ -50,7 +50,7 @@ def test_assess_risk_assigns_low_and_default_reason_for_unknown_port() -> None:
             "host": "192.168.1.12",
             "state": "open",
             "protocol": "tcp",
-            "port": 99999,
+            "port": 12345,
             "service": "unknown",
             "product_version": "",
         }
@@ -62,7 +62,7 @@ def test_assess_risk_assigns_low_and_default_reason_for_unknown_port() -> None:
     assert assessed[0]["risk_level"] == "Low"
     assert (
         assessed[0]["risk_reason"]
-        == "No specific high-risk profile matched for this port."
+        == "No specific port profile matched; exposure still requires review."
     )
 
 
@@ -134,3 +134,12 @@ def test_summarise_risks_returns_zero_counts_for_empty_input() -> None:
     assert summary["counts"]["Low"] == 0
     assert summary["critical_findings"] == []
     assert summary["high_findings"] == []
+
+
+def test_uncertain_and_closed_are_not_exposure_priorities():
+    results = [{"port": 445, "state": state} for state in ("closed", "filtered", "open|filtered")]
+    results += [{"port": None, "state": "observation"}, {"port": 99999, "state": "open"}]
+    assessed = assess_risk(results)
+    assert all(item["risk_level"] == "Info" for item in assessed)
+    assert summarise_risks(assessed)["counts"]["Info"] == 5
+    assert summarise_risks(assessed)["counts"]["Critical"] == 0

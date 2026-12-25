@@ -111,7 +111,7 @@ RISKY_PORTS: Dict[int, Dict[str, str]] = {
 
 def assess_risk(scan_results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
-    Add risk metadata to each scan result item based on known risky ports.
+    Add heuristic review priorities, not confirmed vulnerabilities or CVSS severity.
 
     Expected input item shape (from scanner.py):
     {
@@ -130,12 +130,15 @@ def assess_risk(scan_results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         assessed_item = dict(result)
         port = assessed_item.get("port")
 
-        # Default classification for unknown/non-risky ports.
+        # Default heuristic for open but unprofiled ports.
         risk_level = "Low"
-        risk_reason = "No specific high-risk profile matched for this port."
+        risk_reason = "No specific port profile matched; exposure still requires review."
 
         # Only evaluate known integer port values against the risk dictionary.
-        if isinstance(port, int) and port in RISKY_PORTS:
+        if assessed_item.get("state") != "open" or type(port) is not int or not 1 <= port <= 65535:
+            risk_level = "Info"
+            risk_reason = "Unconfirmed exposure or host metadata; not a confirmed open-port finding."
+        elif port in RISKY_PORTS:
             risk_info = RISKY_PORTS[port]
             risk_level = risk_info["risk_level"]
             risk_reason = risk_info["reason"]
@@ -153,23 +156,23 @@ def summarise_risks(assessed_results: List[Dict[str, Any]]) -> Dict[str, Any]:
 
     Returns:
     {
-        "counts": {"Critical": int, "High": int, "Medium": int, "Low": int},
+        "counts": {"Critical": int, "High": int, "Medium": int, "Low": int, "Info": int},
         "critical_findings": [...],
         "high_findings": [...]
     }
     """
     summary: Dict[str, Any] = {
-        "counts": {"Critical": 0, "High": 0, "Medium": 0, "Low": 0},
+        "counts": {"Critical": 0, "High": 0, "Medium": 0, "Low": 0, "Info": 0},
         "critical_findings": [],
         "high_findings": [],
     }
 
     for finding in assessed_results:
-        level = finding.get("risk_level", "Low")
+        level = finding.get("risk_level", "Info")
 
         # Keep counters stable even if unexpected levels are present.
         if level not in summary["counts"]:
-            summary["counts"][level] = 0
+            level = "Info"
 
         summary["counts"][level] += 1
 
