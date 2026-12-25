@@ -1,134 +1,113 @@
-"""Network scanning helpers built on top of python-nmap."""
+"""Bounded, single-loopback-host scanning for the portfolio lab."""
 
+from __future__ import annotations
+
+import ipaddress
+import re
 from typing import Any, Dict, List
 
 import nmap
 
+MAX_PORTS = 1024
+SCAN_TIMEOUT_SECONDS = 180
+
+
+class ScanError(RuntimeError):
+    """The scan did not complete successfully; no empty-success fallback."""
+
+
+def validate_target(target: str) -> str:
+    """Accept only a single literal IPv4 loopback address (or localhost)."""
+    if target == "localhost":
+        return "127.0.0.1"
+    try:
+        address = ipaddress.IPv4Address(target)
+    except ValueError as exc:
+        raise ValueError("use one IPv4 loopback address or localhost") from exc
+    if not address.is_loopback:
+        raise ValueError("this portfolio lab only scans IPv4 loopback addresses")
+    return str(address)
+
+
+def validate_ports(ports: str) -> str:
+    """Validate a numeric port list/range and limit the number of unique ports."""
+    if not ports or not re.fullmatch(r"[0-9,-]{1,8192}", ports):
+        raise ValueError("ports must be numeric comma-separated values or ranges")
+    selected = set()
+    for part in ports.split(","):
+        if not re.fullmatch(r"[0-9]{1,5}(?:-[0-9]{1,5})?", part):
+            raise ValueError("invalid port or range")
+        bounds = [int(value) for value in part.split("-")]
+        first, last = bounds[0], bounds[-1]
+        if not 1 <= first <= last <= 65535 or last - first + 1 > MAX_PORTS:
+            raise ValueError("invalid or oversized port range")
+        selected.update(range(first, last + 1))
+        if len(selected) > MAX_PORTS:
+            raise ValueError(f"select at most {MAX_PORTS} unique ports")
+    return ",".join(str(port) for port in sorted(selected))
+
 
 def _format_results(scanner: nmap.PortScanner) -> List[Dict[str, Any]]:
-    """Convert python-nmap scan data to a flat list of dictionaries."""
-    results: List[Dict[str, Any]] = []
-
-    # Iterate over all discovered hosts in the scanner results.
+    """Include confirmed open ports and explicitly uncertain open|filtered rows."""
+    results = []
     for host in scanner.all_hosts():
-        host_state = scanner[host].state() if "status" in scanner[host] else "unknown"
-
-        # Iterate over each protocol block (e.g. tcp, udp) for this host.
         for protocol in scanner[host].all_protocols():
-            ports = scanner[host][protocol]
-
-            # Add one normalized dictionary per scanned port.
-            for port in sorted(ports.keys()):
-                service = ports[port]
-                product = service.get("product", "")
-                version = service.get("version", "")
-
-                # Combine product + version when both are present.
-                if product and version:
-                    product_version = f"{product} {version}"
-                else:
-                    product_version = product or version or ""
-
-                results.append(
-                    {
-                        "host": host,
-                        "state": service.get("state", host_state),
-                        "protocol": protocol,
-                        "port": port,
-                        "service": service.get("name", ""),
-                        "product_version": product_version,
-                    }
+            for port, service in sorted(scanner[host][protocol].items()):
+                state = service.get("state", "unknown")
+                if state not in {"open", "open|filtered"}:
+                    continue
+                product_version = " ".join(
+                    value for value in (service.get("product", ""), service.get("version", "")) if value
                 )
-
+                results.append({
+                    "host": host,
+                    "state": state,
+                    "protocol": protocol,
+                    "port": port,
+                    "service": service.get("name", ""),
+                    "product_version": product_version,
+                })
     return results
 
 
-def scan_tcp(target: str, ports: str) -> List[Dict[str, Any]]:
-    """
-    Scan TCP ports with service/version detection.
-
-    Uses nmap arguments:
-    -sV : probe open ports to determine service/version
-    -T4 : faster timing template
-    """
+def _scan(target: str, arguments: str, ports: str | None = None) -> nmap.PortScanner:
+    target = validate_target(target)
+    if ports is not None:
+        ports = validate_ports(ports)
     try:
         scanner = nmap.PortScanner()
-        scanner.scan(hosts=target, ports=ports, arguments="-sV -T4")
-        return _format_results(scanner)
-    except nmap.PortScannerError as err:
-        print(f"[TCP scan error] Failed to run nmap scan on {target}: {err}")
-    except Exception as err:  # noqa: BLE001
-        print(f"[TCP scan error] Unexpected error while scanning {target}: {err}")
+        data = scanner.scan(hosts=target, ports=ports, arguments=arguments, timeout=SCAN_TIMEOUT_SECONDS)
+    except (nmap.PortScannerError, nmap.PortScannerTimeout, OSError) as exc:
+        raise ScanError("Nmap failed or timed out; check installation and permissions") from exc
+    # Require the requested host in a successful response; no host is not proof of no exposure.
+    if data.get("nmap", {}).get("scaninfo", {}).get("error"):
+        raise ScanError("Nmap reported an incomplete scan")
+    if target not in scanner.all_hosts() or scanner[target].state() != "up":
+        raise ScanError("Nmap returned no data for the requested host")
+    return scanner
 
-    return []
+
+def scan_tcp(target: str, ports: str) -> List[Dict[str, Any]]:
+    """Use a non-privileged TCP connect scan with existing service detection."""
+    return _format_results(_scan(target, "-sT -sV -n", ports))
 
 
 def scan_udp(target: str, ports: str) -> List[Dict[str, Any]]:
-    """
-    Scan UDP ports (root privileges required by nmap for reliable UDP scans).
-
-    Uses nmap arguments:
-    -sU : UDP scan
-    -T4 : faster timing template
-    """
-    try:
-        scanner = nmap.PortScanner()
-        scanner.scan(hosts=target, ports=ports, arguments="-sU -T4")
-        return _format_results(scanner)
-    except nmap.PortScannerError as err:
-        print(
-            f"[UDP scan error] Failed to run UDP scan on {target}. "
-            f"Root privileges may be required: {err}"
-        )
-    except Exception as err:  # noqa: BLE001
-        print(f"[UDP scan error] Unexpected error while scanning {target}: {err}")
-
-    return []
+    """Optional loopback UDP scan; Nmap may require elevated privileges."""
+    return _format_results(_scan(target, "-sU -n", ports))
 
 
-def scan_os(target: str) -> List[Dict[str, Any]]:
-    """
-    Attempt OS detection (root privileges required by nmap).
-
-    Uses nmap argument:
-    -O : enable OS fingerprinting
-    """
-    try:
-        scanner = nmap.PortScanner()
-        scanner.scan(hosts=target, arguments="-O")
-
-        # OS detection does not always include per-port entries.
-        # We still return a normalized list and include any discovered ports.
-        results = _format_results(scanner)
-
-        # If no ports were returned but host data exists, add a host-level result.
-        if not results:
-            for host in scanner.all_hosts():
-                host_state = scanner[host].state() if "status" in scanner[host] else "unknown"
-                os_name = ""
-
-                os_matches = scanner[host].get("osmatch", [])
-                if os_matches:
-                    os_name = os_matches[0].get("name", "")
-
-                results.append(
-                    {
-                        "host": host,
-                        "state": host_state,
-                        "protocol": "n/a",
-                        "port": None,
-                        "service": "os-detection",
-                        "product_version": os_name,
-                    }
-                )
-
-        return results
-    except nmap.PortScannerError as err:
-        print(
-            f"[OS scan error] Failed to run OS detection on {target}. "
-            f"Root privileges may be required: {err}"
-        )
-    except Exception as err:  # noqa: BLE001
-        print(f"[OS scan error] Unexpected error while scanning {target}: {err}")
-
-    return []
+def scan_os(target: str, ports: str) -> List[Dict[str, Any]]:
+    """Return OS guesses as host metadata rather than duplicate port findings."""
+    scanner = _scan(target, "-O -n", ports)
+    return [{
+        "host": host,
+        "state": "observation",
+        "protocol": "n/a",
+        "port": None,
+        "service": "os-detection",
+        "product_version": (
+            scanner[host].get("osmatch", [{}])[0].get("name", "")
+            if scanner[host].get("osmatch") else "No OS match reported"
+        ),
+    } for host in scanner.all_hosts()]

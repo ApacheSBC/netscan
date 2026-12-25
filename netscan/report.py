@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 from typing import Any, Dict, List
@@ -39,20 +39,13 @@ def save_json(results: List[Dict[str, Any]], output_path: str) -> None:
     """
     Save full enriched scan results as pretty-printed JSON.
 
-    Any write/serialization errors are caught and printed.
+    Write errors propagate to the caller; existing reports are never overwritten.
     """
-    try:
-        path = Path(output_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        with path.open("w", encoding="utf-8") as file_obj:
-            json.dump(results, file_obj, indent=2, ensure_ascii=False)
-
-        print(f"JSON report saved: {path}")
-    except OSError as err:
-        print(f"[Report error] Could not write JSON report to {output_path}: {err}")
-    except TypeError as err:
-        print(f"[Report error] Could not serialize JSON report data: {err}")
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as file_obj:
+        json.dump(results, file_obj, indent=2, ensure_ascii=False)
+    print(f"JSON report saved: {path}")
 
 
 def save_html(
@@ -67,13 +60,13 @@ def save_html(
     - Color-coded findings table
     - Authorized-use disclaimer footer
     """
-    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     counts = summary.get("counts", {})
 
     # Build table rows with risk color coding and escaped content.
     rows_html: List[str] = []
     for item in results:
-        risk_level = str(item.get("risk_level", "Low"))
+        risk_level = str(item.get("risk_level", "Info"))
         row_color = _get_risk_color(risk_level)
         rows_html.append(
             (
@@ -81,28 +74,32 @@ def save_html(
                 "<td>{host}</td>"
                 "<td>{port}</td>"
                 "<td>{protocol}</td>"
+                "<td>{state}</td>"
                 "<td>{service}</td>"
                 "<td>{product_version}</td>"
                 "<td><strong>{risk_level}</strong></td>"
                 "<td>{risk_reason}</td>"
                 "<td>{cve_ids}</td>"
+                "<td>{cve_status}</td>"
                 "</tr>"
             ).format(
                 bg=escape(row_color),
                 host=escape(str(item.get("host", "-"))),
                 port=escape(str(item.get("port", "-"))),
                 protocol=escape(str(item.get("protocol", "-"))),
+                state=escape(str(item.get("state", "-"))),
                 service=escape(str(item.get("service", "-"))),
                 product_version=escape(str(item.get("product_version", "-"))),
                 risk_level=escape(risk_level),
                 risk_reason=escape(str(item.get("risk_reason", "-"))),
                 cve_ids=escape(_extract_cve_ids(item.get("cves", []))),
+                cve_status=escape(str(item.get("cve_status", "not requested"))),
             )
         )
 
     if not rows_html:
         rows_html.append(
-            "<tr><td colspan='8' style='text-align:center;'>No findings available.</td></tr>"
+            "<tr><td colspan='10' style='text-align:center;'>No findings available.</td></tr>"
         )
 
     html_content = f"""<!DOCTYPE html>
@@ -144,7 +141,7 @@ def save_html(
     }}
     .summary-grid {{
       display: grid;
-      grid-template-columns: repeat(4, minmax(120px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
       gap: 12px;
     }}
     .summary-card {{
@@ -184,18 +181,19 @@ def save_html(
 <body>
   <div class="container">
     <div class="header">
-      <h1>Network Security Scan Report</h1>
+      <h1>NetScan Exposure Review</h1>
       <p><strong>Target:</strong> {escape(target)}</p>
       <p><strong>Generated:</strong> {escape(timestamp)}</p>
     </div>
 
     <div class="section">
-      <h2>Risk Summary</h2>
+      <h2>Heuristic review priorities</h2>
       <div class="summary-grid">
         <div class="summary-card critical">Critical: {escape(str(counts.get("Critical", 0)))}</div>
         <div class="summary-card high">High: {escape(str(counts.get("High", 0)))}</div>
         <div class="summary-card medium">Medium: {escape(str(counts.get("Medium", 0)))}</div>
         <div class="summary-card low">Low: {escape(str(counts.get("Low", 0)))}</div>
+        <div class="summary-card">Info: {escape(str(counts.get("Info", 0)))}</div>
       </div>
     </div>
 
@@ -207,11 +205,13 @@ def save_html(
             <th>Host</th>
             <th>Port</th>
             <th>Protocol</th>
+            <th>State</th>
             <th>Service</th>
             <th>Product/Version</th>
             <th>Risk Level</th>
             <th>Risk Reason</th>
-            <th>CVE IDs</th>
+            <th>CVE keyword candidates (unverified)</th>
+            <th>Lookup status</th>
           </tr>
         </thead>
         <tbody>
@@ -221,6 +221,7 @@ def save_html(
     </div>
 
     <div class="footer">
+      Port-based priorities are not vulnerability confirmations. NVD keyword results require manual applicability verification.
       Disclaimer: This tool is intended for defensive security testing on authorized systems only.
       Unauthorized scanning may violate policy and law.
     </div>
@@ -229,16 +230,11 @@ def save_html(
 </html>
 """
 
-    try:
-        path = Path(output_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-
-        with path.open("w", encoding="utf-8") as file_obj:
-            file_obj.write(html_content)
-
-        print(f"HTML report saved: {path}")
-    except OSError as err:
-        print(f"[Report error] Could not write HTML report to {output_path}: {err}")
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as file_obj:
+        file_obj.write(html_content)
+    print(f"HTML report saved: {path}")
 
 
 def generate_reports(
@@ -252,7 +248,7 @@ def generate_reports(
 
     Returns a dictionary with the generated report paths.
     """
-    timestamp_slug = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp_slug = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%fZ")
     base_dir = Path(output_dir)
     json_path = base_dir / f"scan_report_{timestamp_slug}.json"
     html_path = base_dir / f"scan_report_{timestamp_slug}.html"

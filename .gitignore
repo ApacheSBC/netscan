@@ -1,0 +1,11 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.coverage
+local-reports/
+reports/
+ci-evidence/
+.env
+.env.*
